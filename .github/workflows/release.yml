@@ -1,0 +1,97 @@
+# Push to main -> test -> build -> GitHub release `shotclip-<sha7>` with one raw binary per
+# target (`shotclip-<target triple>`). Installed copies poll releases (`shotclip update`, every
+# 10 min) and replace themselves.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "LICENSE", "install.sh"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, test: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, test: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, test: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - if: matrix.test
+        run: cargo fmt --all --check
+      - if: matrix.test
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - if: matrix.test
+        run: cargo test --locked
+      - name: build
+        shell: bash
+        run: BUILD_ID="${GITHUB_SHA::7}" cargo build --release --locked --target ${{ matrix.target }}
+      - name: stage asset
+        shell: bash
+        run: |
+          mkdir dist
+          out="dist/shotclip-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/shotclip" "$out"
+          # ad-hoc signature: required to run on Apple silicon, harmless on Intel
+          if [[ "${{ runner.os }}" == macOS ]]; then codesign --force --sign - "$out"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shotclip-${{ matrix.target }}
+          path: dist/*
+
+  # Keeps the code compiling on Windows, which doesn't ship yet.
+  portability:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: publish
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          sha="${GITHUB_SHA::7}"
+          gh release create "shotclip-$sha" dist/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "shotclip $sha" \
+            --notes "$(printf 'Automated build of %s.\n\n%s\n\nInstall: `curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh`' "$GITHUB_SHA" "$COMMIT_MSG" "$GITHUB_REPOSITORY")"
+      - name: prune old releases (keep 5)
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,publishedAt \
+            -q 'map(select(.tagName | startswith("shotclip-"))) | sort_by(.publishedAt) | reverse | .[5:] | .[].tagName' |
+            xargs -r -I{} gh release delete {} --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
